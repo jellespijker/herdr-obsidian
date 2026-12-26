@@ -121,7 +121,25 @@ function ghostBtn(id, label, t, opts = {}) {
     .child(String(label ?? ""));
 }
 
-function resolveWorkspaceTarget(lastTarget) {
+function isHomeLikeDir(dir) {
+  if (!dir) return true;
+  const s = String(dir).trim();
+  return (
+    s === "/" ||
+    s === "/home" ||
+    s === "/Users" ||
+    /^\/home\/[^/]+\/?$/.test(s) ||
+    /^\/Users\/[^/]+\/?$/.test(s)
+  );
+}
+
+function addUniqueCwd(list, cwd) {
+  if (cwd && typeof cwd === "string" && !list.includes(cwd)) {
+    list.push(cwd);
+  }
+}
+
+function resolveWorkspaceTarget(lastTarget, resolvedCwdBySpace, navOverride) {
   const p = props() || {};
   const allSpaces = spaces() || [];
   const allPanes = panes() || [];
@@ -142,26 +160,17 @@ function resolveWorkspaceTarget(lastTarget) {
     ? spacePanes.filter((pn) => pn.tab === activeTab && pn.terminal && pn.cwd)
     : [];
   const tabTermPane =
-    activeTabPanes.find(
-      (pn) =>
-        !/^\/home\/[^/]+\/?$/.test(pn.cwd) && !/^\/Users\/[^/]+\/?$/.test(pn.cwd)
-    ) ||
+    activeTabPanes.find((pn) => !isHomeLikeDir(pn.cwd)) ||
     activeTabPanes[0] ||
     null;
   const spaceTermPaneWithCwd =
-    spacePanes.find(
-      (pn) =>
-        pn.terminal &&
-        pn.cwd &&
-        !/^\/home\/[^/]+\/?$/.test(pn.cwd) &&
-        !/^\/Users\/[^/]+\/?$/.test(pn.cwd)
-    ) ||
+    spacePanes.find((pn) => pn.terminal && pn.cwd && !isHomeLikeDir(pn.cwd)) ||
     spacePanes.find((pn) => pn.terminal && pn.cwd) ||
     null;
   const focusedInSpaceCwd = focusedInSpace ? f.cwd : null;
   const focusedInSpaceTerm = focusedInSpace ? f.terminal : null;
 
-  const on =
+  const rawOn =
     p.on ||
     p.machine ||
     activeSpace?.machine ||
@@ -169,24 +178,46 @@ function resolveWorkspaceTarget(lastTarget) {
       ? focusedInSpaceTerm.split("/")[0]
       : null) ||
     null;
+  const on = rawOn === "local" ? null : rawOn;
 
+  const spaceId = activeSpace?.id || null;
+  const cachedCwd = spaceId && resolvedCwdBySpace ? resolvedCwdBySpace[spaceId] : null;
+  const sameSpaceNavCwd =
+    navOverride &&
+    navOverride.cwd &&
+    (navOverride.on || null) === (on || null) &&
+    (!navOverride.spaceId || navOverride.spaceId === spaceId)
+      ? navOverride.cwd
+      : null;
   const sameSpaceLastCwd =
-    lastTarget && lastTarget.spaceId === activeSpace?.id ? lastTarget.cwd : null;
+    lastTarget && lastTarget.spaceId === spaceId ? lastTarget.cwd : null;
 
-  const cwd =
-    p.cwd ||
-    p.folder ||
-    focusedTermPane?.cwd ||
-    tabTermPane?.cwd ||
-    focusedInSpaceCwd ||
-    spaceTermPaneWithCwd?.cwd ||
-    (activeSpace?.name === "~" ? home() : activeSpace?.folder) ||
-    sameSpaceLastCwd ||
-    home() ||
-    null;
+  const rawCandidates = [];
+  addUniqueCwd(rawCandidates, p.cwd || p.folder);
+  addUniqueCwd(rawCandidates, sameSpaceNavCwd);
+  addUniqueCwd(rawCandidates, cachedCwd);
+  addUniqueCwd(rawCandidates, focusedTermPane?.cwd);
+  addUniqueCwd(rawCandidates, tabTermPane?.cwd);
+  addUniqueCwd(rawCandidates, focusedInSpaceCwd);
+  addUniqueCwd(rawCandidates, spaceTermPaneWithCwd?.cwd);
+  for (const pn of spacePanes) {
+    if (pn.cwd) addUniqueCwd(rawCandidates, pn.cwd);
+  }
+  if (activeSpace?.folder && activeSpace?.name !== "~") {
+    addUniqueCwd(rawCandidates, activeSpace.folder);
+  }
+  addUniqueCwd(rawCandidates, sameSpaceLastCwd);
+  if (!on && rawCandidates.length === 0) {
+    addUniqueCwd(rawCandidates, home());
+  }
+
+  const nonHome = rawCandidates.filter((c) => !isHomeLikeDir(c));
+  const homeOnly = rawCandidates.filter((c) => isHomeLikeDir(c));
+  const candidates = [...nonHome, ...homeOnly];
+  const cwd = candidates[0] || null;
 
   const sameSpaceLastPane =
-    lastTarget && lastTarget.spaceId === activeSpace?.id ? lastTarget.pane : null;
+    lastTarget && lastTarget.spaceId === spaceId ? lastTarget.pane : null;
 
   const rawPane =
     focusedTermPane?.terminal ||
@@ -199,9 +230,10 @@ function resolveWorkspaceTarget(lastTarget) {
 
   return {
     cwd,
-    on: on === "local" ? null : on,
+    candidates,
+    on,
     pane,
-    spaceId: activeSpace?.id || null,
+    spaceId,
     spaceName: activeSpace?.name || "Workspace",
   };
 }
@@ -213,6 +245,8 @@ export default class ObsidianVault extends View {
     this.lastTarget = null;
     this.lastTargetKey = "";
     this.lastLocalCwd = null;
+    this.resolvedCwdBySpace = {};
+    this.navOverride = null;
     this.state = null;
     this.loading = false;
     this.loadingTargetKey = "";
@@ -359,8 +393,16 @@ export default class ObsidianVault extends View {
         this.activeNotePath = tgt;
       }
     }
-    if (nav.cwd && !nav.on) {
-      this.lastLocalCwd = String(nav.cwd);
+    if (nav.cwd) {
+      const activeSpace = (spaces() || []).find((s) => s.active) || null;
+      this.navOverride = {
+        cwd: String(nav.cwd),
+        on: nav.on === "local" ? null : (nav.on ?? null),
+        spaceId: activeSpace?.id || null,
+      };
+      if (!nav.on) {
+        this.lastLocalCwd = String(nav.cwd);
+      }
     }
     return true;
   }
@@ -484,7 +526,13 @@ export default class ObsidianVault extends View {
     if (navUpdated) {
       cx.notify();
     }
-    const target = resolveWorkspaceTarget(this.lastTarget);
+    const target = resolveWorkspaceTarget(this.lastTarget, this.resolvedCwdBySpace, this.navOverride);
+    const candidates =
+      Array.isArray(target.candidates) && target.candidates.length
+        ? target.candidates
+        : target.cwd
+        ? [target.cwd]
+        : [];
     const targetKey = `${target.on || "local"}:${target.spaceId || ""}:${target.cwd || ""}`;
     this.lastTargetKey = targetKey;
 
@@ -501,7 +549,7 @@ export default class ObsidianVault extends View {
         this.lastLocalCwd = target.cwd;
       }
     }
-    if (!target.cwd) return;
+    if (!candidates.length) return;
 
     this.loading = true;
     this.loadingTargetKey = targetKey;
@@ -541,20 +589,67 @@ export default class ObsidianVault extends View {
 
     cx.spawn(async (cx) => {
       try {
-        const res = await exec("herdr-obsidian", buildArgs(target.cwd, target.pane), {
-          cwd: target.cwd,
-          on: target.on,
-        }).catch((e) => ({ code: 127, stdout: "", stderr: String(e) }));
+        let lastRes = null;
+        let data = null;
+        let chosenCwd = candidates[0];
+        let cliMissingErr = null;
+
+        for (const candCwd of candidates) {
+          chosenCwd = candCwd;
+          const res = await exec("herdr-obsidian", buildArgs(candCwd, target.pane), {
+            cwd: candCwd,
+            on: target.on,
+            timeout: 20000,
+          }).catch((e) => ({ code: 127, stdout: "", stderr: String(e) }));
+
+          if (reqSeq !== this.refreshSeq) return;
+          lastRes = res;
+
+          if (res.code === 0 && res.stdout) {
+            let parsed = null;
+            try {
+              parsed = JSON.parse(res.stdout);
+            } catch {}
+            if (parsed) {
+              data = parsed;
+              if (parsed.has_vault !== false && parsed.vault_root) {
+                if (target.spaceId) {
+                  this.resolvedCwdBySpace[target.spaceId] = candCwd;
+                }
+                break;
+              }
+            }
+          } else {
+            const errStr = String(res.stderr || res.stdout || "").toLowerCase();
+            if (
+              res.code === 127 ||
+              errStr.includes("not found") ||
+              errStr.includes("no such file or directory") ||
+              errStr.includes("enoent")
+            ) {
+              if (
+                errStr.includes("herdr-obsidian") ||
+                errStr.includes("not found") ||
+                res.code === 127
+              ) {
+                cliMissingErr = `herdr-obsidian CLI not available on ${target.on || "local"}: ${String(
+                  res.stderr || "exit 127"
+                ).slice(0, 140)}`;
+                break;
+              }
+            }
+          }
+        }
 
         if (reqSeq !== this.refreshSeq) return;
 
-        if (res.code !== 0) {
+        if (!data) {
           this.state = {
             ok: true,
             has_vault: false,
             vault_root: null,
             vault_name: null,
-            cwd: target.cwd,
+            cwd: chosenCwd,
             stats: { total_notes: 0, total_canvases: 0, total_assets: 0, total_links: 0 },
             bookmarks: [],
             tree: [],
@@ -562,10 +657,11 @@ export default class ObsidianVault extends View {
             active_note: null,
             search_results: [],
           };
-          this.error = null;
+          this.error = cliMissingErr || (lastRes && lastRes.code !== 0 ? String(lastRes.stderr || "").trim().slice(0, 180) || null : null);
           return;
         }
-        const data = JSON.parse(res.stdout);
+        const effectiveTarget = { ...target, cwd: chosenCwd };
+        this.lastTarget = effectiveTarget;
         const prevVaultRoot = this.state?.vault_root;
         this.state = data;
         this.error = null;
@@ -609,7 +705,7 @@ export default class ObsidianVault extends View {
           this.historyIndex = 0;
         }
 
-        await this.ensureAllAssets(data, target, cx);
+        await this.ensureAllAssets(data, effectiveTarget, cx);
 
         if (this.editMode && data.active_note && this.editorNotePath !== data.active_note.relpath) {
           this.setupEditorForNote(data.active_note);
@@ -3238,7 +3334,7 @@ export default class ObsidianVault extends View {
     }
     if (!checking()) {
       const navUpdated = this.consumeSharedNav();
-      const curTarget = resolveWorkspaceTarget(this.lastTarget);
+      const curTarget = resolveWorkspaceTarget(this.lastTarget, this.resolvedCwdBySpace, this.navOverride);
       const curTargetKey = `${curTarget.on || "local"}:${curTarget.spaceId || ""}:${curTarget.cwd || ""}`;
       if (curTargetKey !== this.lastTargetKey || navUpdated) {
         if (
